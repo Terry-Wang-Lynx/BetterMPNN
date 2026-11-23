@@ -1,15 +1,17 @@
 <h1 align="center">BetterMPNN</h1>
 
 > [!WARNING]
-> **Experimental validation status:** BetterMPNN has not undergone comprehensive, rigorous laboratory validation. Although this repository includes limited wet-lab results from selected applications, these observations do not establish the framework's general effectiveness, robustness, or reproducibility. All designed sequences and computational outputs should therefore be treated as research hypotheses requiring independent experimental validation.
+> **Experimental validation status:** BetterMPNN has not undergone comprehensive, rigorous laboratory validation. Although this repository summarizes limited preliminary wet-lab results from selected applications, these observations do not establish the framework's general effectiveness, robustness, or reproducibility. All designed sequences and computational outputs should therefore be treated as research hypotheses requiring independent experimental validation.
 
-BetterMPNN is a reinforcement learning driven framework for protein sequence deep optimization. We use **Group Relative Policy Optimization (GRPO)** to fine-tune ProteinMPNN in specific tasks, enabling efficient protein sequence design through an exploration-evaluation-optimization loop. With a pluggable structure prediction environment as the reward signal, the framework can take a target from backbone to high-performance binders in hours when sampling is parallelized across GPUs on a cluster (single-GPU runs are correspondingly slower).
+BetterMPNN is a reinforcement-learning framework for fixed-backbone protein sequence optimization. It uses **Group Relative Policy Optimization (GRPO)** with structure-prediction feedback (e.g., AlphaFold 3) to adapt ProteinMPNN sequence sampling through an exploration–evaluation–optimization loop. With a pluggable structure prediction environment as the reward signal, the framework enriches high-confidence candidate sequences for a target backbone and also supports frozen large-scale multi-seed screening parallelized across GPUs on a cluster.
 
 ## Design
 
-Current protein design tools can generate sequences in a forward pass but have no mechanism to learn from downstream evaluation. BetterMPNN bridges this gap by introducing a reinforcement learning feedback loop: an **Environment** (any structure predictor) scores the generated sequences, and **GRPO** uses those scores to iteratively update ProteinMPNN — enabling the model to learn from evaluation outcomes and progressively converge toward higher-quality designs.
+Current protein design tools can generate sequences in a forward pass but have no mechanism to learn from downstream evaluation. BetterMPNN bridges this gap by introducing a reinforcement learning feedback loop: an **Environment** (any structure predictor) scores the generated sequences, and **GRPO** uses those scores to iteratively update ProteinMPNN — enabling the model to learn from evaluation outcomes and progressively converge toward higher-scoring designs.
 
 ![BetterMPNN Workflow](assets/images/workflow.webp)
+
+*Overview of the full design workflow. Upstream backbone generation (e.g., RFdiffusion) and manual trajectory monitoring / backbone switching are external workflow steps; this repository implements the core fixed-backbone GRPO training loop and frozen screening pipeline.*
 
 The three components:
 
@@ -17,7 +19,7 @@ The three components:
 - **Environment** — Black-box scoring: `sequence → scalar reward`. Pluggable — AF3, Protenix, ESMFold, or any custom predictor
 - **GRPO** — Computes group-relative advantages and updates the agent with KL-regularized policy gradient
 
-Each step: sample N sequences → score them → compute advantages relative to the group mean → backpropagate GRPO loss → repeat. Each step samples fresh on-policy and takes a single update, so the importance ratio is 1 and no PPO-style clipping is needed. The policy is kept in eval mode (dropout off) during sampling and log-prob evaluation so the log-probs are deterministic — the importance ratio stays exactly 1 and the step-0 KL is exactly 0; parameters remain trainable.
+Each step: sample N sequences → score them → compute advantages relative to the group mean → backpropagate the KL-regularized GRPO loss → repeat. Each step draws fresh sequences and takes a single gradient update with a detached self-ratio (value 1, no PPO-style clipping). The policy is kept in eval mode (dropout off) during sampling and log-prob evaluation so forward log-probs are deterministic — step-0 KL is 0 while parameters remain trainable. Sampling uses configurable temperature, while log-probs are evaluated from unscaled forward logits under the same decoding order.
 
 **Two modes**
 
@@ -28,9 +30,9 @@ Both modes support **small-molecule ligands** (SMILES), **residue-level design s
 
 **Reward Function (AlphaFold 3 example)**
 
-The included AF3 environment combines: `Reward = a * (1 - PAE / PAE_MAX) + b * ipTM + c * pTM - d * clash_penalty`
+The included AF3 environment combines: `Reward = clamp(a * (1 - PAE / PAE_MAX) + b * ipTM + c * pTM - d * clash_penalty [+ RMSD terms], 0, 1)`
 
-where `PAE` is the mean of AF3's inter-chain `chain_pair_pae_min` between the designed chain and the others (an interface-confidence proxy, not the full mean PAE matrix).
+where `PAE` is the mean of AF3's inter-chain `chain_pair_pae_min` between the designed chain and the others (an interface-confidence proxy, not the full mean PAE matrix), `PAE_MAX = 31.75`, and optional `open_rmsd` / `closed_rmsd` terms activate when conformational reference PDBs and weights are provided.
 
 By pre-computing the target's MSA and running AF3 in inference-only mode (no data pipeline), each evaluation takes on the order of a minute on a modern data-center GPU; exact timing depends on the GPU, sequence lengths, and the number of diffusion samples and recycles.
 
@@ -46,7 +48,7 @@ The [2025 iGEM Wiki](https://2025.igem.wiki/shanghaitech-china/software) documen
 
 **Training Trajectories**
 
-(a)–(b): suboptimal backbones — noisy rewards, poor convergence. (c)–(d): viable backbones — clear reward improvement over training.
+Illustrative AF3 reward curves from development runs (structure-prediction confidence rewards, not experimental binding measurements). (a)–(b): suboptimal backbones — noisy rewards, poor convergence. (c)–(d): viable backbones — clear reward improvement over training.
 
 ![Training Trajectories](assets/images/training_trajectories.webp)
 
@@ -78,7 +80,7 @@ Download ProteinMPNN weights:
 ```bash
 mkdir -p weights/vanilla
 wget -P weights/vanilla \
-    https://files.ipd.uw.edu/pub/training_sets/ProteinMPNN/v_48_020.pt
+    https://raw.githubusercontent.com/dauparas/ProteinMPNN/main/vanilla_model_weights/v_48_020.pt
 ```
 
 **Run**
@@ -116,7 +118,7 @@ Sampling outputs land in `passed/` (cleared all filters incl. specificity),
 2. **AF3 template JSON** — sequences with pre-computed MSA (`configs/af3_template.json`)
 3. **Config YAML** — training parameters (`configs/example.yaml`)
 
-Only the target needs a rich MSA; the redesigned chain uses a single-sequence MSA. Obtain the target MSA from the [AlphaFold Server](https://alphafoldserver.com/) or Jackhmmer and paste it into the corresponding chain's `unpairedMsa`/`pairedMsa` field in the template JSON (AF3 A3M format). For the redesigned chain, keep a single-sequence MSA: a two-line `>name\n<SEQUENCE>` block whose second line is the query sequence — BetterMPNN substitutes each designed sequence into that line at runtime.
+Only the target needs a rich MSA; the redesigned chain uses a single-sequence MSA. The bundled `configs/af3_template.json` ships with a minimal single-sequence placeholder for chain B (GZMK) to keep the repository lightweight; for production AF3 runs with `run_data_pipeline: false`, obtain the target MSA from the [AlphaFold Server](https://alphafoldserver.com/) or Jackhmmer and paste it into chain B's `unpairedMsa`/`pairedMsa` field in AF3 A3M format (or set `run_data_pipeline: true`). For the redesigned chain, keep a single-sequence MSA: a two-line `>name\n<SEQUENCE>` block whose second line is the query sequence — BetterMPNN substitutes each designed sequence into that line at runtime.
 
 The bundled `configs/af3_template.json` is a protein–protein binder (no ligand). To use the `ligand.smiles` / `decoy_smiles` features, add a `ligand` entry to the template — otherwise those options raise a clear error.
 
@@ -137,13 +139,13 @@ The "Default" column below shows the values used in `configs/example.yaml`; the 
 | `iterative` | `false` | Update backbone each step |
 | `seed` | `0`* | Random seed for reproducibility (*example configs set `0`; the dataclass default is `None` = nondeterministic) |
 | `design_chain_id` | `"A"` | Chain ID used for Cα/RMSD extraction (must match `chain`) |
-| `num_seeds` | `5` | AF3 seeds per variant (sample mode) |
+| `num_seeds` | `5` | AF3 seeds per variant in sample mode (`configs/example_sampling.yaml` uses `10`) |
 | `design.redesign_residues` | `[]` | Restrict design to these residues, e.g. `["A10","A11"]` (empty = whole chain) |
 | `ligand.smiles` | none | Target small-molecule SMILES |
-| `decoy_smiles` | `[]` | Interferent SMILES for specificity filtering (sample mode) |
+| `decoy_smiles` | `[]` | Interferent SMILES for specificity filtering (`sample` mode; also evaluated on the top variant/step in `train` mode) |
 | `open_ref_pdb` / `closed_ref_pdb` | none | Reference structures for conformational RMSD |
 
-> Three settings select the same chain and must agree: `chain` (the chain ProteinMPNN redesigns), `environment.design_chain_index` (its position in the template JSON `sequences` list), and `design_chain_id` (the chain used for Cα/RMSD extraction). They are cross-checked at startup (the run aborts if `design_chain_index` doesn't point to `chain`), and a misconfigured RMSD reference fails fast.
+> Three settings select the same chain and must agree: `chain` (the chain ProteinMPNN redesigns), `environment.design_chain_index` (its position in the template JSON `sequences` list), and `design_chain_id` (the chain used for Cα/RMSD extraction). They are cross-checked at startup (the run aborts if `design_chain_index` doesn't point to `chain`), and a misconfigured RMSD reference fails fast. Passing `--chain` on the CLI keeps `design_chain_id` in sync automatically when they agreed in the config.
 
 > `seed` makes the Python/NumPy/torch sampling reproducible (per step, `seed + step`); GPU kernel nondeterminism and AF3/JAX inference are not controlled, so exact scores may still vary slightly across machines.
 
@@ -189,7 +191,7 @@ class MyPredictor(Environment):
 
 ## Development
 
-Run the unit tests (GRPO math, config loading, RMSD — no GPU needed):
+Run the unit tests (GRPO math, config loading, AF3 parsing/filtering, pipeline mocks, RMSD — no GPU needed):
 
 ```bash
 pip install -e ".[dev]"
@@ -202,7 +204,7 @@ pytest -q
 
 - **ProteinMPNN:** J. Dauparas, et al. *Science* (2022). [Paper](https://www.science.org/doi/10.1126/science.add2187) | [Code](https://github.com/dauparas/ProteinMPNN)
 - **AlphaFold 3:** J. Abramson, et al. *Nature* (2024). [Paper](https://www.nature.com/articles/s41586-024-07487-w) | [Code](https://github.com/google-deepmind/alphafold3)
-- **GRPO:** DeepSeek-AI. (2025). [Paper](https://github.com/deepseek-ai/DeepSeek-R1/blob/main/DeepSeek_R1.pdf)
+- **GRPO:** Z. Shao, et al. *DeepSeekMath* (2024). [Paper](https://arxiv.org/abs/2402.03300) | DeepSeek-AI *DeepSeek-R1* (2025). [Paper](https://github.com/deepseek-ai/DeepSeek-R1/blob/main/DeepSeek_R1.pdf)
 
 ## Contributors
 

@@ -52,7 +52,9 @@ environment:
   # af3_sif: ""
   # af3_env_script: "/path/to/af3_env.sh"
 
-  # AF3 input template (must include unpairedMsa and pairedMsa for each chain)
+  # AF3 input template. Note: the bundled template uses a minimal single-sequence
+  # placeholder for chain B; insert a pre-computed target MSA (or set
+  # run_data_pipeline: true) for production AF3 runs.
   template_json: "configs/af3_template.json"
 
   # Skip MSA computation (use pre-computed MSA in template)

@@ -52,6 +52,8 @@ environment:
   af3_model_dir: "/path/to/alphafold3/model"
   af3_db_dir: "/path/to/alphafold3/dataset"
   apptainer_path: "auto"
+  # Bundled template uses a minimal single-sequence placeholder for chain B;
+  # insert a pre-computed target MSA (or set run_data_pipeline: true) for production runs.
   template_json: "configs/af3_template.json"
   run_data_pipeline: false
   design_chain_index: 0      # binder (chain A) is sequences[0] in the template
