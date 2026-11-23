@@ -24,17 +24,18 @@ set -euo pipefail
 
 export PYTHONUNBUFFERED=1
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Under SLURM `sbatch` copies scripts to a spool dir, so prefer SLURM_SUBMIT_DIR.
+REPO_DIR="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "${REPO_DIR}"
 mkdir -p logs
 
 CONFIG_FILE="${1:-configs/example_sampling.yaml}"
 [ -f "${CONFIG_FILE}" ] || { echo "Config not found: ${CONFIG_FILE}"; exit 1; }
 
-NUM_TASKS=4   # must match --array count
+NUM_TASKS="${SLURM_ARRAY_TASK_COUNT:-4}"   # defaults to 4 locally; matches --array under SLURM
 TASK_ID="${SLURM_ARRAY_TASK_ID:-0}"
 
-TOTAL_STEPS="$(awk '/^steps:/{print $2; exit}' "${CONFIG_FILE}")"
+TOTAL_STEPS="$(awk '/^steps:/{sub(/#.*/, ""); gsub(/\r/, ""); print $2; exit}' "${CONFIG_FILE}")"
 TOTAL_STEPS="${TOTAL_STEPS:-100}"
 
 STEPS_PER_TASK=$(( (TOTAL_STEPS + NUM_TASKS - 1) / NUM_TASKS ))

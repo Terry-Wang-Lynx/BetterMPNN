@@ -116,3 +116,56 @@ def test_redesign_residues_no_chain_match_designs_whole_chain():
     assert d.get_redesign_positions("A") == []
     # And matching positions are returned for the chain they belong to.
     assert d.get_redesign_positions("B") == [10, 11]
+
+
+def test_reward_weights_only_under_environment_preserved(tmp_path):
+    """Specifying only reward_weights under environment must not silently drop them."""
+    path = _write(tmp_path, """
+        pdb: "x.pdb"
+        environment:
+          reward_weights:
+            iptm: 0.8
+            ptm: 0.2
+            pae: 0.0
+            clash_penalty: 0.05
+    """)
+    cfg = Config.from_yaml(path)
+    assert cfg.environment.reward_weights.iptm == 0.8
+    assert cfg.environment.reward_weights.ptm == 0.2
+    assert cfg.environment.reward_weights.pae == 0.0
+    assert cfg.environment.reward_weights.clash_penalty == 0.05
+
+
+def test_empty_and_null_yaml_sections_do_not_crash(tmp_path):
+    path = _write(tmp_path, """
+        pdb: "x.pdb"
+        environment:
+        filter:
+        design:
+          redesign_residues:
+        decoy_smiles:
+    """)
+    cfg = Config.from_yaml(path)
+    assert cfg.pdb == "x.pdb"
+    assert cfg.design.redesign_residues == []
+    assert cfg.decoy_smiles == []
+
+
+def test_redesign_residues_rejects_zero_and_deduplicates():
+    import pytest
+    with pytest.raises(ValueError):
+        DesignConfig(redesign_residues=["A0"])
+    d = DesignConfig(redesign_residues=["A11", "A10", "A10"])
+    assert d.get_redesign_positions("A") == [10, 11]
+
+
+def test_config_to_yaml_roundtrip(tmp_path):
+    orig = Config(pdb="examples/scaffold.pdb", chain="A", steps=5, seed=7)
+    orig.environment.reward_weights.iptm = 0.75
+    out = tmp_path / "roundtrip.yaml"
+    orig.to_yaml(str(out))
+    reloaded = Config.from_yaml(str(out))
+    assert reloaded.pdb == orig.pdb
+    assert reloaded.steps == 5
+    assert reloaded.seed == 7
+    assert reloaded.environment.reward_weights.iptm == 0.75

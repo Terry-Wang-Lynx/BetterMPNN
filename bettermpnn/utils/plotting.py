@@ -30,7 +30,7 @@ def plot_training_curves(results: list[dict], output_dir: str) -> None:
     # 1. Reward with min/max band
     mean_r = [r["mean_reward"] for r in results]
     axes[0, 0].plot(steps, mean_r, "b-o", markersize=2, label="Mean")
-    if "max_reward" in results[0]:
+    if all("max_reward" in r and "min_reward" in r for r in results):
         max_r = [r["max_reward"] for r in results]
         min_r = [r["min_reward"] for r in results]
         axes[0, 0].fill_between(steps, min_r, max_r, alpha=0.2, color="b")
@@ -53,26 +53,27 @@ def plot_training_curves(results: list[dict], output_dir: str) -> None:
     ax_kl.tick_params(axis="y", labelcolor="g")
     axes[0, 1].set_title("Loss & KL")
 
-    # 3. iPTM and pTM (if available)
-    if "iptm" in results[0]:
-        axes[1, 0].plot(steps, [r.get("iptm", 0) for r in results], "m-o", markersize=2, label="iPTM")
-    if "ptm" in results[0]:
-        axes[1, 0].plot(steps, [r.get("ptm", 0) for r in results], "c-s", markersize=2, label="pTM")
-    if "ranking_score" in results[0]:
-        axes[1, 0].plot(steps, [r.get("ranking_score", 0) for r in results], "k-^", markersize=2, label="Ranking")
+    # 3. iPTM and pTM (if available in any step)
+    if any("iptm" in r for r in results):
+        axes[1, 0].plot(steps, [r.get("iptm", float("nan")) for r in results], "m-o", markersize=2, label="iPTM")
+    if any("ptm" in r for r in results):
+        axes[1, 0].plot(steps, [r.get("ptm", float("nan")) for r in results], "c-s", markersize=2, label="pTM")
+    if any("ranking_score" in r for r in results):
+        axes[1, 0].plot(steps, [r.get("ranking_score", float("nan")) for r in results], "k-^", markersize=2, label="Ranking")
     axes[1, 0].set_title("Structural Metrics")
     axes[1, 0].set_xlabel("Step")
-    axes[1, 0].legend(fontsize=8)
+    if axes[1, 0].get_legend_handles_labels()[0]:
+        axes[1, 0].legend(fontsize=8)
     axes[1, 0].grid(True, alpha=0.3)
 
     # 4. PAE and clash
-    if "mean_pae" in results[0]:
-        axes[1, 1].plot(steps, [r.get("mean_pae", 0) for r in results], "r-o", markersize=2, label="Mean PAE")
+    if any("mean_pae" in r for r in results):
+        axes[1, 1].plot(steps, [r.get("mean_pae", float("nan")) for r in results], "r-o", markersize=2, label="Mean PAE")
         axes[1, 1].set_ylabel("PAE", color="r")
         axes[1, 1].tick_params(axis="y", labelcolor="r")
-    if "has_clash" in results[0]:
+    if any("has_clash" in r for r in results):
         ax_clash = axes[1, 1].twinx()
-        ax_clash.plot(steps, [r.get("has_clash", 0) for r in results], "k--", linewidth=0.8, label="Clash")
+        ax_clash.plot(steps, [r.get("has_clash", float("nan")) for r in results], "k--", linewidth=0.8, label="Clash")
         ax_clash.set_ylabel("Clash", color="k")
     axes[1, 1].set_title("PAE & Clash")
     axes[1, 1].set_xlabel("Step")

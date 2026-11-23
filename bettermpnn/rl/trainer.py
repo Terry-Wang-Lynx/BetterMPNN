@@ -86,8 +86,8 @@ class Trainer:
                 metrics.get("mean_pae", ""),
                 metrics.get("has_clash", ""),
                 metrics.get("ranking_score", ""),
-                f"{metrics.get('open_rmsd'):.3f}" if "open_rmsd" in metrics else "",
-                f"{metrics.get('closed_rmsd'):.3f}" if "closed_rmsd" in metrics else "",
+                f"{metrics['open_rmsd']:.3f}" if metrics.get("open_rmsd") is not None else "",
+                f"{metrics['closed_rmsd']:.3f}" if metrics.get("closed_rmsd") is not None else "",
                 "Y" if di.get("tested") else "N",
                 di.get("passed_str", ""),
                 time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -131,8 +131,9 @@ class Trainer:
         # Final save
         total_time = time.time() - start_time
         logger.info(f"\nTraining complete. Total time: {total_time:.1f}s ({total_time/60:.1f}min)")
-        logger.info(f"  Initial reward: {results[0]['mean_reward']:.4f}")
-        logger.info(f"  Final reward:   {results[-1]['mean_reward']:.4f}")
+        if results:
+            logger.info(f"  Initial reward: {results[0]['mean_reward']:.4f}")
+            logger.info(f"  Final reward:   {results[-1]['mean_reward']:.4f}")
 
         final_path = os.path.join(cfg.output_dir, "mpnn_final.pt")
         self.mpnn.save(final_path, extra={"results": results})
@@ -158,13 +159,19 @@ class Trainer:
         results = self.env.evaluate_batch(samples.sequences, step=step)
         metrics_acc = defaultdict(list)
 
-        # 1. Identify best variant index for this step
-        best_idx = np.argmax([r.score for r in results])
-        
+        # Exclude failed AF3 variants (score=0.0) from best selection and GRPO baseline.
+        valid = [i for i, r in enumerate(results) if "error" not in r.metrics]
+        n_failed = len(results) - len(valid)
+        if n_failed:
+            logger.warning(f"  {n_failed}/{len(results)} variant(s) failed AF3; excluded from update")
+
+        # 1. Identify best valid variant index for this step
+        best_idx = max(valid, key=lambda i: results[i].score) if valid else None
+
         for i, (seq, res) in enumerate(zip(samples.sequences, results)):
             decoy_info = {}
             # Optional: Run decoy check for the BEST variant of each step to track specificity progress
-            if i == best_idx and cfg.decoy_smiles and hasattr(self.env, 'evaluate_decoys'):
+            if best_idx is not None and i == best_idx and cfg.decoy_smiles and hasattr(self.env, 'evaluate_decoys'):
                 logger.info(f"  variant {i} (BEST): running decoy check...")
                 decoy_results = self.env.evaluate_decoys(
                     sequence=seq,
@@ -195,21 +202,15 @@ class Trainer:
 
             # Save the best structure set, then clean up its decoy predictions
             # (must come after the save so the decoy CIFs still exist to copy).
-            if i == best_idx:
+            if best_idx is not None and i == best_idx:
                 self._save_best_variant_set(step, i, res, decoy_info)
-                if decoy_info.get("tested") and cfg.cleanup_predictions:
+                if decoy_info.get("tested") and cfg.cleanup_predictions and hasattr(self.env, "cleanup_prediction_dir"):
                     for d_idx in range(len(cfg.decoy_smiles)):
                         decoy_job = f"step_{step}_variant_{i}_decoy{d_idx}"
                         self.env.cleanup_prediction_dir(os.path.join(self.env.prediction_dir, decoy_job))
                         self.env.cleanup_prediction_dir(os.path.join(self.env.input_dir, decoy_job))
 
         rewards = torch.tensor([r.score for r in results], device=self.device)
-
-        # Exclude failed AF3 variants (score=0.0) from the GRPO baseline.
-        valid = [i for i, r in enumerate(results) if "error" not in r.metrics]
-        n_failed = len(results) - len(valid)
-        if n_failed:
-            logger.warning(f"  {n_failed}/{len(results)} variant(s) failed AF3; excluded from update")
 
         current_logps = self.mpnn.compute_log_probs(samples)
         with torch.no_grad():
@@ -244,6 +245,14 @@ class Trainer:
         if cfg.iterative:
             self._maybe_update_backbone(results, step)
 
+        # --- Cleanup target AF3 prediction files (after best-set copy & backbone update) ---
+        if cfg.cleanup_predictions and hasattr(self.env, "cleanup_prediction_dir") and hasattr(self.env, "prediction_dir"):
+            for i in range(len(results)):
+                job = f"step_{step}_variant_{i}"
+                self.env.cleanup_prediction_dir(os.path.join(self.env.prediction_dir, job))
+                if hasattr(self.env, "input_dir"):
+                    self.env.cleanup_prediction_dir(os.path.join(self.env.input_dir, job))
+
         # --- Cleanup GPU ---
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -263,8 +272,11 @@ class Trainer:
         }
 
     def _maybe_update_backbone(self, results, step: int) -> None:
-        """Update the backbone PDB to the best predicted structure (iterative mode)."""
-        best = max(results, key=lambda r: r.score)
+        """Update the backbone PDB to the best valid predicted structure (iterative mode)."""
+        valid_results = [r for r in results if "error" not in r.metrics]
+        if not valid_results:
+            return
+        best = max(valid_results, key=lambda r: r.score)
         if best.structure_path and os.path.exists(best.structure_path):
             new_pdb = os.path.join(self.config.output_dir, f"backbone_step_{step}.pdb")
             try:

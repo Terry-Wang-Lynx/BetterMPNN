@@ -207,3 +207,125 @@ def test_example_scaffold_matches_template():
     template = json.loads(tpl.read_text())
     seq0 = template["sequences"][0]["protein"]["sequence"]
     assert ca_a == len(seq0), f"scaffold chain A has {ca_a} residues but template[0] has {len(seq0)}"
+
+
+def test_find_all_seed_outputs_supports_unprefixed_and_excludes_toplevel_duplicate(tmp_path):
+    """AF3 writes a top-level ranked summary plus seed-N_sample-M subdirectories
+    containing `summary_confidences.json` (v3.0.1+) or `*_summary_confidences.json`.
+    The top-level duplicate must not be counted alongside per-seed subdirectories."""
+    env = _make_env(tmp_path, design_chain_index=0)
+    out = tmp_path / "pred" / "job"
+    out.mkdir(parents=True)
+    # Top-level duplicate (must be ignored when seed-* dirs exist)
+    (out / "job_summary_confidences.json").write_text('{"iptm": 0.9, "ptm": 0.9}')
+    # Official AF3 v3.0.1+ unprefixed per-seed summaries
+    for s in (2, 1):
+        for m in (1, 0):
+            sd = out / f"seed-{s}_sample-{m}"
+            sd.mkdir()
+            (sd / "summary_confidences.json").write_text('{"iptm": 0.85, "ptm": 0.9}')
+    found = env._find_all_seed_outputs(str(tmp_path / "pred"))
+    assert len(found) == 4
+    assert [seed for seed, _, _ in found] == [1, 1, 2, 2]
+    assert all("seed-" in d for _, d, _ in found)
+
+
+def test_evaluate_all_seeds_counts_distinct_seeds_for_missing(tmp_path, monkeypatch):
+    """5 samples from 1 seed must not mask 1 missing seed when num_seeds=2."""
+    env = _make_env(tmp_path, design_chain_index=0)
+
+    def fake_run(json_path, output_dir, job_name):
+        job_dir = tmp_path / "out" / "af3_predictions" / job_name / "job"
+        for m in range(3):
+            sd = job_dir / f"seed-1_sample-{m}"
+            sd.mkdir(parents=True, exist_ok=True)
+            (sd / "summary_confidences.json").write_text(
+                json.dumps({"iptm": 0.95, "ptm": 0.9, "has_clash": 0.0, "chain_pair_pae_min": [[0, 2], [2, 0]]})
+            )
+            (sd / "model.cif").write_text("# empty cif\n")
+        return True
+
+    monkeypatch.setattr(env, "_run_af3", fake_run)
+    res = env.evaluate_all_seeds("AAAA", step=0, variant=0, num_seeds=2, filter_config=FilterConfig(iptm_min=0.9))
+    # 3 samples from seed 1 (all pass) + 1 synthetic missing-seed failure
+    assert sum(1 for r in res if r.passed) == 3
+    assert sum(1 for r in res if r.seed == -1 and not r.passed) == 1
+
+
+def test_evaluate_decoys_fails_closed_when_closed_rmsd_uncomputable(tmp_path, monkeypatch):
+    """If closed_ref_ca is provided, missing decoy CIF must fail specificity closed."""
+    import numpy as np
+    tp = tmp_path / "decoy_test"
+    tp.mkdir(parents=True)
+    template = {
+        "name": "t",
+        "modelSeeds": [1],
+        "sequences": [
+            {"protein": {"id": ["A"], "sequence": "AAAA", "unpairedMsa": ">A\nAAAA"}},
+            {"ligand": {"id": ["L"], "smiles": "CCO"}},
+        ],
+    }
+    tpl = tp / "template.json"
+    tpl.write_text(json.dumps(template))
+    env = AlphaFold3Environment(EnvironmentConfig(template_json=str(tpl), design_chain_index=0),
+                                output_dir=str(tp / "out"))
+
+    def fake_run(json_path, output_dir, job_name):
+        sd = tp / "out" / "af3_predictions" / job_name / "job" / "seed-1_sample-0"
+        sd.mkdir(parents=True, exist_ok=True)
+        # Low decoy iPTM, but NO model.cif written -> closed_rmsd uncomputable
+        (sd / "summary_confidences.json").write_text(
+            json.dumps({"iptm": 0.1, "ptm": 0.8, "has_clash": 0.0, "chain_pair_pae_min": [[0, 10], [10, 0]]})
+        )
+        return True
+
+    monkeypatch.setattr(env, "_run_af3", fake_run)
+    closed_ref = np.zeros((4, 3))
+    drs = env.evaluate_decoys(
+        "AAAA", ["c1ccccc1"], step=0, variant=0, num_seeds=1,
+        closed_ref_ca=closed_ref, design_chain_id="A", filter_config=FilterConfig(),
+    )
+    assert len(drs) == 1
+    assert drs[0].passed_specificity is False
+
+
+def test_parse_summary_handles_null_pae_and_null_clash(tmp_path):
+    env = _make_env(tmp_path, design_chain_index=0)
+    p = tmp_path / "ligand_summary.json"
+    p.write_text(json.dumps({
+        "iptm": 0.82,
+        "ptm": 0.91,
+        "has_clash": None,
+        "ranking_score": None,
+        "chain_pair_pae_min": [[0.0, None], [4.0, 0.0]],
+    }))
+    m = env._parse_summary_file(str(p))
+    assert m is not None
+    assert abs(m["mean_pae"] - 4.0) < 1e-9
+    assert m["has_clash"] == 1.0
+    assert m["ranking_score"] == 0.0
+
+
+def test_negative_design_chain_index_rejected_in_builder(tmp_path):
+    env = _make_env(tmp_path, design_chain_index=-1)
+    try:
+        env._create_input_json("AAAA", "job")
+        assert False, "expected ValueError for negative design_chain_index"
+    except ValueError:
+        pass
+
+
+def test_find_summary_and_structure_ignore_parent_seed_name(tmp_path):
+    """A parent directory containing 'seed-' must not break top-level preference."""
+    base = tmp_path / "run_seed-0" / "pred"
+    top = base / "job"
+    sub = top / "seed-1_sample-0"
+    sub.mkdir(parents=True)
+    top_sum = top / "job_summary_confidences.json"
+    sub_sum = sub / "summary_confidences.json"
+    top_cif = top / "job_model.cif"
+    sub_cif = sub / "model.cif"
+    for p in (top_sum, sub_sum, top_cif, sub_cif):
+        p.write_text("{}")
+    assert AlphaFold3Environment._find_summary_file(str(base)) == str(top_sum)
+    assert AlphaFold3Environment._find_structure_path(str(base)) == str(top_cif)

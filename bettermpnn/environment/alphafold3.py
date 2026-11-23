@@ -45,6 +45,7 @@ class SeedResult:
     passed: bool = False
     decoy_results: List[DecoyResult] = field(default_factory=list)
     predicted_apo_path: Optional[str] = None
+    sample: Optional[int] = None
 
 
 class AlphaFold3Environment(Environment):
@@ -211,12 +212,16 @@ class AlphaFold3Environment(Environment):
             if summary:
                 seed_dirs = [(0, output_dir, summary)]
 
+        parsed_seed_ids = set()
         for seed_idx, seed_dir, summary_path in seed_dirs:
             try:
                 # Parse metrics
                 metrics = self._parse_summary_file(summary_path)
                 if metrics is None:
                     continue
+                parsed_seed_ids.add(seed_idx)
+
+                sample_idx = self._extract_sample_index(os.path.basename(seed_dir))
 
                 # Find structure CIF
                 cif_path = self._find_structure_in_dir(seed_dir)
@@ -265,6 +270,7 @@ class AlphaFold3Environment(Environment):
                     structure_path=cif_path,
                     passed=passed,
                     decoy_results=[], # Will be populated by Sampler after decoy testing
+                    sample=sample_idx,
                 )
                 seed_results.append(sr)
 
@@ -273,9 +279,9 @@ class AlphaFold3Environment(Environment):
 
         # Emit explicit failed results for any seeds AF3 did not produce, so they
         # count toward the pass-rate denominator instead of silently vanishing.
-        missing = num_seeds - len(seed_results)
+        missing = num_seeds - len(parsed_seed_ids)
         if missing > 0:
-            logger.warning(f"{job_name}: parsed {len(seed_results)}/{num_seeds} AF3 seeds; rest counted as failed.")
+            logger.warning(f"{job_name}: parsed {len(parsed_seed_ids)}/{num_seeds} AF3 seeds; rest counted as failed.")
             for _ in range(missing):
                 seed_results.append(SeedResult(seed=-1, metrics={"error": "missing_seed"}, passed=False))
         return seed_results
@@ -351,7 +357,7 @@ class AlphaFold3Environment(Environment):
         chain (in place). Shared by all builders; raises on a bad template."""
         idx = self.config.design_chain_index
         sequences = data.get("sequences", [])
-        if idx >= len(sequences):
+        if not (0 <= idx < len(sequences)):
             raise ValueError(f"design_chain_index={idx} out of range ({len(sequences)} entries).")
         chain = sequences[idx].get("protein")
         if chain is None:
@@ -558,14 +564,16 @@ class AlphaFold3Environment(Environment):
 
             best_iptm = 0.0
             min_closed_rmsd = float("inf")  # worst-case (lowest) closed_rmsd for decoy
-            parsed_seeds = 0
+            parsed_seed_ids = set()
+            want_closed = closed_ref_ca is not None and len(closed_ref_ca) > 0
+            rmsd_failed = False
 
             for seed_idx, seed_dir, summary_path in seed_dirs:
                 try:
                     metrics = self._parse_summary_file(summary_path)
                     if metrics is None:
                         continue
-                    parsed_seeds += 1
+                    parsed_seed_ids.add(seed_idx)
 
                     cif_path = self._find_structure_in_dir(seed_dir)
                     iptm = metrics.get("iptm", 0.0)
@@ -574,14 +582,23 @@ class AlphaFold3Environment(Environment):
                         best_decoy_cif = cif_path
 
                     # Decoy should NOT cause closing: track smallest closed_rmsd.
-                    if cif_path and closed_ref_ca is not None and len(closed_ref_ca) > 0:
-                        try:
-                            pred_ca = extract_ca_from_cif(cif_path, design_chain_id)
-                            if len(pred_ca) > 0:
-                                closed_rmsd = calculate_rmsd(pred_ca, closed_ref_ca, align=True)
-                                min_closed_rmsd = min(min_closed_rmsd, closed_rmsd)
-                        except Exception as e:
-                            logger.debug(f"Decoy RMSD failed for seed {seed_idx}: {e}")
+                    # Fail closed if a closed reference was given and RMSD cannot be computed.
+                    if want_closed:
+                        if not cif_path:
+                            logger.warning(f"Decoy {job_name} seed {seed_idx}: missing CIF for closed_rmsd; failing closed.")
+                            rmsd_failed = True
+                        else:
+                            try:
+                                pred_ca = extract_ca_from_cif(cif_path, design_chain_id)
+                                if len(pred_ca) == 0:
+                                    logger.warning(f"Decoy {job_name} seed {seed_idx}: no Cα for chain {design_chain_id}; failing closed.")
+                                    rmsd_failed = True
+                                else:
+                                    closed_rmsd = calculate_rmsd(pred_ca, closed_ref_ca, align=True)
+                                    min_closed_rmsd = min(min_closed_rmsd, closed_rmsd)
+                            except Exception as e:
+                                logger.warning(f"Decoy RMSD failed for {job_name} seed {seed_idx} ({e}); failing closed.")
+                                rmsd_failed = True
 
                 except Exception as e:
                     logger.warning(f"Decoy seed {seed_idx} parse failed: {e}")
@@ -591,19 +608,24 @@ class AlphaFold3Environment(Environment):
             dr.min_closed_rmsd = min_closed_rmsd
             dr.structure_path = best_decoy_cif
 
-            if parsed_seeds < num_seeds:
+            if len(parsed_seed_ids) < num_seeds:
                 # Worst-case specificity needs all seeds: a missing one could have
                 # been the high-iPTM / closed-state case, so fail closed.
                 logger.warning(
-                    f"Decoy {job_name}: only {parsed_seeds}/{num_seeds} seeds parsed; "
+                    f"Decoy {job_name}: only {len(parsed_seed_ids)}/{num_seeds} seeds parsed; "
                     f"specificity fails closed."
                 )
                 dr.passed_specificity = False
                 decoy_results.append(dr)
                 continue
 
+            if want_closed and rmsd_failed:
+                dr.passed_specificity = False
+                decoy_results.append(dr)
+                continue
+
             # Evaluate specificity
-            dr.causes_closing = (min_closed_rmsd <= fc.decoy_closed_rmsd_min)
+            dr.causes_closing = (min_closed_rmsd <= fc.decoy_closed_rmsd_min) if want_closed else False
             dr.passed_specificity = (
                 best_iptm <= fc.decoy_iptm_max and not dr.causes_closing
             )
@@ -652,7 +674,7 @@ class AlphaFold3Environment(Environment):
             runtime = self._resolve_container_runtime(cfg.apptainer_path)
             cmd = [
                 runtime, "exec", "--nv",
-                "-B", f"{os.path.dirname(json_path)}:/input",
+                "-B", f"{os.path.abspath(os.path.dirname(json_path))}:/input",
                 "-B", f"{cfg.af3_run_dir}:/af3_run",
                 "-B", f"{cfg.af3_model_dir}:/model",
                 "-B", f"{os.path.abspath(output_dir)}:/output",
@@ -705,35 +727,64 @@ class AlphaFold3Environment(Environment):
             logger.error(f"AF3 error: {e}")
             return False
 
+    @staticmethod
+    def _is_summary_filename(filename: str) -> bool:
+        """Match both AF3 v3.0.1+ (`summary_confidences.json`) and prefixed summaries."""
+        return filename == "summary_confidences.json" or filename.endswith("_summary_confidences.json")
+
+    @staticmethod
+    def _extract_sample_index(dir_name: str) -> Optional[int]:
+        """Parse sample index from AF3 dir name `seed-<N>_sample-<M>`, if present."""
+        if "sample-" in dir_name:
+            try:
+                return int(dir_name.split("sample-")[1].split("_")[0])
+            except (IndexError, ValueError):
+                return None
+        return None
+
     def _find_all_seed_outputs(self, output_dir: str) -> list[tuple[int, str, str]]:
-        """Find all seed output directories and their summary files.
+        """Find all per-seed output directories and their summary files.
 
         AF3 output structure is typically:
-          output_dir/<job_name>/seed-<N>_sample-0/
-            *_summary_confidences.json
-            *_model.cif
+          output_dir/<job_name>/
+            <job_name>_summary_confidences.json       (top-level ranked duplicate)
+            seed-<N>_sample-<M>/
+              summary_confidences.json                (or *_summary_confidences.json)
+              model.cif                               (or *_model.cif)
+
+        When per-seed subdirectories (`seed-<N>...`) exist, returns ONLY those
+        entries so the top-level ranked copy is not double-counted as seed 0.
+        Falls back to top-level summaries only when no per-seed directories exist.
 
         Returns:
             List of (seed_index, seed_dir_path, summary_file_path)
         """
-        results = []
-        for root, dirs, files in os.walk(output_dir):
-            for f in files:
-                if f.endswith("_summary_confidences.json"):
+        seed_entries = []
+        top_entries = []
+        for root, _, files in os.walk(output_dir):
+            for f in sorted(files):
+                if self._is_summary_filename(f):
                     summary_path = os.path.join(root, f)
-                    # Extract seed index from directory name
                     dir_name = os.path.basename(root)
-                    seed_idx = 0
                     if "seed-" in dir_name:
+                        seed_idx = 0
                         try:
                             seed_part = dir_name.split("seed-")[1].split("_")[0]
                             seed_idx = int(seed_part)
                         except (IndexError, ValueError):
                             pass
-                    results.append((seed_idx, root, summary_path))
+                        sample_idx = self._extract_sample_index(dir_name)
+                        sort_key = (seed_idx, sample_idx if sample_idx is not None else -1, root)
+                        seed_entries.append((sort_key, seed_idx, root, summary_path))
+                    else:
+                        top_entries.append((0, root, summary_path))
 
-        results.sort(key=lambda x: x[0])
-        return results
+        if seed_entries:
+            seed_entries.sort(key=lambda x: x[0])
+            return [(seed_idx, root, summary_path) for _, seed_idx, root, summary_path in seed_entries]
+
+        top_entries.sort(key=lambda x: (x[1], x[2]))
+        return top_entries
 
     def _parse_results(self, output_dir: str) -> Optional[dict]:
         """Find and parse summary_confidences.json from AF3 output (legacy)."""
@@ -759,8 +810,8 @@ class AlphaFold3Environment(Environment):
             metrics = {
                 "iptm": float(data["iptm"]) if data.get("iptm") is not None else 0.0,
                 "ptm": float(data["ptm"]),
-                "has_clash": float(data.get("has_clash", 1.0)),
-                "ranking_score": float(data.get("ranking_score") or 0.0),
+                "has_clash": float(data["has_clash"]) if data.get("has_clash") is not None else 1.0,
+                "ranking_score": float(data["ranking_score"]) if data.get("ranking_score") is not None else 0.0,
                 "mean_pae": self._extract_mean_pae(data),
                 "chain_ptm": data.get("chain_ptm", []),
             }
@@ -776,7 +827,7 @@ class AlphaFold3Environment(Environment):
     def _extract_mean_pae(self, data: dict) -> float:
         """Mean inter-chain PAE (both directions) between the designed chain and
         every other chain, via design_chain_index (not a hardcoded 0/1 pair)."""
-        m = data.get("chain_pair_pae_min", [])
+        m = data.get("chain_pair_pae_min") or []
         n = len(m)
         if n < 2:
             return PAE_MAX
@@ -787,10 +838,10 @@ class AlphaFold3Environment(Environment):
         for j in range(n):
             if j == i:
                 continue
-            if i < len(m) and j < len(m[i]):
-                vals.append(m[i][j])
-            if j < len(m) and i < len(m[j]):
-                vals.append(m[j][i])
+            if i < len(m) and m[i] is not None and j < len(m[i]) and m[i][j] is not None:
+                vals.append(float(m[i][j]))
+            if j < len(m) and m[j] is not None and i < len(m[j]) and m[j][i] is not None:
+                vals.append(float(m[j][i]))
         return sum(vals) / len(vals) if vals else PAE_MAX
 
     def _calculate_reward(self, metrics: dict) -> float:
@@ -823,12 +874,17 @@ class AlphaFold3Environment(Environment):
 
     @staticmethod
     def _find_summary_file(directory: str) -> Optional[str]:
-        """Recursively find the summary_confidences.json file."""
+        """Recursively find a summary_confidences.json, preferring top-level ranked summaries."""
+        cands = []
         for root, _, files in os.walk(directory):
             for f in files:
-                if f.endswith("_summary_confidences.json"):
-                    return os.path.join(root, f)
-        return None
+                if AlphaFold3Environment._is_summary_filename(f):
+                    cands.append(os.path.join(root, f))
+        if not cands:
+            return None
+        cands.sort()
+        ranked = [c for c in cands if "seed-" not in os.path.relpath(c, directory)]
+        return (ranked or cands)[0]
 
     @staticmethod
     def _find_structure_path(directory: str) -> Optional[str]:
@@ -842,18 +898,24 @@ class AlphaFold3Environment(Environment):
                     cands.append(os.path.join(root, f))
         if not cands:
             return None
+        cands.sort()
         # Prefer a ranked model file not inside a per-seed subdirectory.
-        ranked = [c for c in cands if "seed-" not in c and "_model.cif" in c]
+        ranked = [
+            c for c in cands
+            if "seed-" not in os.path.relpath(c, directory)
+            and (os.path.basename(c) == "model.cif" or "_model.cif" in os.path.basename(c))
+        ]
         return (ranked or cands)[0]
 
     @staticmethod
     def _find_structure_in_dir(directory: str) -> Optional[str]:
         """Find a CIF model file in a specific directory."""
-        for f in os.listdir(directory):
+        files = sorted(os.listdir(directory))
+        for f in files:
             if f.endswith(".cif") and ("model" in f or "sample" in f):
                 return os.path.join(directory, f)
         # Fallback: any CIF file
-        for f in os.listdir(directory):
+        for f in files:
             if f.endswith(".cif"):
                 return os.path.join(directory, f)
         return None

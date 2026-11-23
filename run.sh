@@ -19,8 +19,8 @@ set -euo pipefail
 
 export PYTHONUNBUFFERED=1
 
-# Resolve repo root from this script's location (portable; no hardcoded path).
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve repo root: under SLURM `sbatch` copies scripts to a spool dir, so prefer SLURM_SUBMIT_DIR.
+REPO_DIR="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 cd "${REPO_DIR}"
 mkdir -p logs
 

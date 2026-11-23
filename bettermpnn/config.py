@@ -40,14 +40,16 @@ class DesignConfig:
     redesign_residues: List[str] = field(default_factory=list)
 
     def __post_init__(self):
+        if self.redesign_residues is None:
+            self.redesign_residues = []
         for entry in self.redesign_residues:
-            if not re.match(r'^[A-Za-z]\d+$', str(entry)):
-                raise ValueError(f"Invalid redesign_residues entry {entry!r}; expected e.g. 'A10'.")
+            if not re.match(r'^[A-Za-z][1-9]\d*$', str(entry)):
+                raise ValueError(f"Invalid redesign_residues entry {entry!r}; expected e.g. 'A10' (1-based).")
 
     def get_redesign_positions(self, chain: str) -> List[int]:
         positions = [int(m.group(2)) for e in self.redesign_residues
-                     if (m := re.match(r'^([A-Za-z])(\d+)$', e)) and m.group(1) == chain]
-        return sorted(positions)
+                     if (m := re.match(r'^([A-Za-z])(\d+)$', str(e))) and m.group(1) == chain]
+        return sorted(set(positions))
 
     def get_fixed_positions(self, chain: str, chain_length: int) -> List[int]:
         """Return 1-based residue numbers to FIX (inverse of redesign).
@@ -182,23 +184,26 @@ class Config:
     def from_yaml(cls, path: str) -> "Config":
         """Load config from a YAML file."""
         with open(path) as f:
-            data = yaml.safe_load(f)
+            data = yaml.safe_load(f) or {}
 
-        env_data = data.pop("environment", {})
-        reward_data = env_data.pop("reward_weights", {})
-        filter_data = data.pop("filter", {})
+        env_data = data.pop("environment", None) or {}
+        reward_data = env_data.pop("reward_weights", None) or {}
+        filter_data = data.pop("filter", None) or {}
         # Map legacy keys
         if "conf_rmsd_min" in filter_data:
             filter_data["open_rmsd_min"] = filter_data.pop("conf_rmsd_min")
         if "decoy_conf_rmsd_max" in filter_data:
             filter_data["decoy_closed_rmsd_min"] = filter_data.pop("decoy_conf_rmsd_max")
-        
-        scaffold_data = data.pop("scaffold", {})
-        ligand_data = data.pop("ligand", {})
-        design_data = data.pop("design", {})
+
+        scaffold_data = data.pop("scaffold", None) or {}
+        ligand_data = data.pop("ligand", None) or {}
+        design_data = data.pop("design", None) or {}
+
+        if "decoy_smiles" in data and data["decoy_smiles"] is None:
+            data["decoy_smiles"] = []
 
         reward_weights = RewardWeights(**reward_data) if reward_data else RewardWeights()
-        env_config = EnvironmentConfig(**env_data, reward_weights=reward_weights) if env_data else EnvironmentConfig()
+        env_config = EnvironmentConfig(**env_data, reward_weights=reward_weights)
         filter_config = FilterConfig(**filter_data) if filter_data else FilterConfig()
         scaffold_config = ScaffoldConfig(**scaffold_data) if scaffold_data else ScaffoldConfig()
         ligand_config = LigandConfig(**ligand_data) if ligand_data else LigandConfig()

@@ -3,6 +3,7 @@
 import csv
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -128,7 +129,7 @@ class Sampler:
                 "PASS" if sr.passed else "FAIL",
                 "Y" if di.get("tested", False) else "N",
                 f"{di['max_iptm']:.3f}" if "max_iptm" in di else "",
-                f"{di['min_closed_rmsd']:.2f}" if "min_closed_rmsd" in di else "",
+                f"{di['min_closed_rmsd']:.2f}" if "min_closed_rmsd" in di and math.isfinite(di["min_closed_rmsd"]) else "",
                 di.get("passed_str", ""),
                 "PASS" if final_pass else "FAIL",
                 sr.structure_path or "",
@@ -148,9 +149,9 @@ class Sampler:
         # Determine which steps this worker handles
         if step_range is not None:
             step_start, step_end = step_range
-            step_end = min(step_end, cfg.steps - 1)
-            steps_to_run = list(range(step_start, step_end + 1))
-            worker_suffix = f"_step{step_start}-{step_end}"
+            clamped_end = min(step_end, cfg.steps - 1)
+            steps_to_run = list(range(step_start, clamped_end + 1))
+            worker_suffix = f"_step{step_start}-{clamped_end if steps_to_run else step_end}"
         else:
             steps_to_run = list(range(cfg.steps))
             worker_suffix = ""
@@ -170,7 +171,7 @@ class Sampler:
         logger.info(f"Variants/step: {cfg.variants}, Seeds/variant: {cfg.num_seeds}")
         logger.info(f"Backbone: {cfg.pdb}, Chain: {cfg.chain}")
         logger.info(f"Filter: iPTM≥{cfg.filter.iptm_min}, open_rmsd≥{cfg.filter.open_rmsd_min}Å, "
-                     f"local_drmsd<{cfg.filter.local_drmsd_max}Å")
+                     f"closed_rmsd≤{cfg.filter.closed_rmsd_max}Å, local_drmsd≤{cfg.filter.local_drmsd_max}Å")
         if cfg.decoy_smiles:
             logger.info(f"Decoy ligands: {len(cfg.decoy_smiles)} interferents")
             logger.info(f"  Decoy iPTM max: {cfg.filter.decoy_iptm_max}, "
@@ -278,6 +279,12 @@ class Sampler:
             if variant_has_pass:
                 self.passed_variants.add((step, i))
 
+            # Append _sample<M> only when multiple diffusion samples share the same seed,
+            # preserving classic stepN_varM_seedK names for single-sample runs.
+            seed_counts = {}
+            for sr in seed_results:
+                seed_counts[sr.seed] = seed_counts.get(sr.seed, 0) + 1
+
             for sr in seed_results:
                 self.total_seeds += 1
                 
@@ -308,7 +315,12 @@ class Sampler:
 
                 if sr.passed:
                     # Create a dedicated directory for this successful candidate
-                    folder_name = f"step{step+1}_var{i}_seed{sr.seed}"
+                    sample_suffix = (
+                        f"_sample{sr.sample}"
+                        if sr.sample is not None and seed_counts.get(sr.seed, 1) > 1
+                        else ""
+                    )
+                    folder_name = f"step{step+1}_var{i}_seed{sr.seed}{sample_suffix}"
                     
                     # 1. Structural only pass directory (even if specificity failed)
                     struct_only_dir = os.path.join(self.passed_struct_dir, folder_name)
@@ -431,6 +443,7 @@ class Sampler:
             "filter_config": {
                 "iptm_min": cfg.filter.iptm_min,
                 "open_rmsd_min": cfg.filter.open_rmsd_min,
+                "closed_rmsd_max": cfg.filter.closed_rmsd_max,
                 "local_drmsd_max": cfg.filter.local_drmsd_max,
                 "ptm_min": cfg.filter.ptm_min,
                 "pae_max": cfg.filter.pae_max,

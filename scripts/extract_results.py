@@ -10,19 +10,21 @@ import argparse
 
 
 def extract_cifs(source_base, dest_base):
+    if not os.path.isdir(source_base):
+        raise FileNotFoundError(f"Source directory not found: {source_base}")
     if not os.path.exists(dest_base):
         os.makedirs(dest_base)
 
-    dir_pattern = re.compile(r"step(\d+)_var(\d+)_seed(\d+)")
+    dir_pattern = re.compile(r"step(\d+)_var(\d+)_seed(\d+)(?:_sample(\d+))?")
     decoy_pattern = re.compile(r"bound_decoy_(\d+)")
 
     count = 0
-    for subdir in os.listdir(source_base):
+    for subdir in sorted(os.listdir(source_base)):
         match = dir_pattern.search(subdir)
         if not match:
             continue
-        step, var, seed = match.groups()
-        prefix = f"{step}_{var}_{seed}"
+        step, var, seed, sample = match.groups()
+        prefix = f"{step}_{var}_{seed}_s{sample}" if sample is not None else f"{step}_{var}_{seed}"
 
         subdir_path = os.path.join(source_base, subdir)
         if not os.path.isdir(subdir_path):

@@ -55,6 +55,10 @@ def main():
     if args.pdb:
         config.pdb = args.pdb
     if args.chain:
+        # Keep design_chain_id in sync when it previously matched chain; explicit
+        # YAML mismatches (chain != design_chain_id) are still caught below.
+        if config.design_chain_id == config.chain:
+            config.design_chain_id = args.chain
         config.chain = args.chain
     if args.steps is not None:
         config.steps = args.steps
@@ -69,18 +73,42 @@ def main():
     if args.seed is not None:
         config.seed = args.seed
 
-    # Validate
+    # Validate before loading heavy model weights
     if not config.pdb:
         parser.error("PDB path is required (via --pdb or config file)")
     if config.steps < 1:
         parser.error(f"steps must be >= 1 (got {config.steps})")
+    if config.variants < 1:
+        parser.error(f"variants must be >= 1 (got {config.variants})")
     # GRPO needs at least two variants per step to form a group baseline.
     if config.mode == "train" and config.variants < 2:
         parser.error(f"train mode needs variants >= 2 to compute group-relative advantages (got {config.variants})")
+    if config.mode == "sample" and config.num_seeds < 1:
+        parser.error(f"num_seeds must be >= 1 in sample mode (got {config.num_seeds})")
+    if config.temperature <= 0:
+        parser.error(f"temperature must be > 0 (got {config.temperature})")
+    # The three chain selectors must agree, or RMSD would be scored on a different
+    # chain than the one being redesigned.
+    if config.chain != config.design_chain_id:
+        parser.error(f"chain={config.chain} != design_chain_id={config.design_chain_id}; they must match.")
     # A design scope that matches no residue on the design chain would silently
     # widen to whole-chain redesign — fail instead.
     if config.design.redesign_residues and not config.design.get_redesign_positions(config.chain):
         parser.error(f"design.redesign_residues is set but none match chain '{config.chain}'")
+
+    # Parse step range early for parallel job array support
+    step_range = None
+    if args.step_range:
+        parts = args.step_range.split("-")
+        try:
+            start, end = int(parts[0]), int(parts[1])
+        except (ValueError, IndexError):
+            parser.error(f"--step-range must be 'START-END' (0-indexed), got {args.step_range!r}")
+        if len(parts) != 2 or start < 0 or end < start:
+            parser.error(f"--step-range must be 'START-END' with 0 <= START <= END, got {args.step_range!r}")
+        step_range = (start, end)
+        if config.mode != "sample":
+            logger.warning("--step-range is only used in sample mode; ignoring in train mode.")
 
     # Reproducibility
     if config.seed is not None:
@@ -105,27 +133,13 @@ def main():
         design_chain_id=config.design_chain_id,
     )
 
-    # The three chain selectors must agree, or RMSD would be scored on a different
-    # chain than the one being redesigned.
-    if config.chain != config.design_chain_id:
-        parser.error(f"chain={config.chain} != design_chain_id={config.design_chain_id}; they must match.")
     env.validate_design_chain(config.chain)
 
     if config.mode == "sample":
         # Sampling mode: frozen MPNN + multi-seed AF3 + filtering
         from .rl.sampler import Sampler
 
-        # Parse step range for parallel job array support
-        step_range = None
-        if args.step_range:
-            parts = args.step_range.split("-")
-            try:
-                start, end = int(parts[0]), int(parts[1])
-            except (ValueError, IndexError):
-                parser.error(f"--step-range must be 'START-END' (0-indexed), got {args.step_range!r}")
-            if len(parts) != 2 or start < 0 or end < start:
-                parser.error(f"--step-range must be 'START-END' with 0 <= START <= END, got {args.step_range!r}")
-            step_range = (start, end)
+        if step_range is not None:
             logger.info(f"Parallel mode: processing steps {step_range[0]}-{step_range[1]}")
 
         sampler = Sampler(mpnn, env, config)

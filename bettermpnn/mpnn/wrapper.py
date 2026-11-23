@@ -90,6 +90,13 @@ class MPNNModel:
         If design_positions is provided (1-based indices), only those positions will be designed.
         """
         pdb_dict_list = parse_PDB(pdb_path, ca_only=False)
+        if not pdb_dict_list or f"seq_chain_{chain}" not in pdb_dict_list[0]:
+            available = [
+                k.replace("seq_chain_", "")
+                for k in (pdb_dict_list[0] if pdb_dict_list else {})
+                if k.startswith("seq_chain_")
+            ]
+            raise ValueError(f"Chain '{chain}' not found in {pdb_path} (available chains: {available}).")
         chain_id_dict = {pdb_dict_list[0]["name"]: ([chain], [])}
         dataset = StructureDatasetPDB(pdb_dict_list, truncate=None, max_length=200000)
         batch_clones = [copy.deepcopy(dataset[0]) for _ in range(n)]
