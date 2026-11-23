@@ -1,7 +1,7 @@
 <h1 align="center">BetterMPNN</h1>
 
 > [!WARNING]
-> **Experimental validation status:** BetterMPNN has not undergone comprehensive, rigorous laboratory validation. Although this repository summarizes limited preliminary wet-lab results from selected applications, these observations do not establish the framework's general effectiveness, robustness, or reproducibility. All designed sequences and computational outputs should therefore be treated as research hypotheses requiring independent experimental validation.
+> **Experimental validation status:** BetterMPNN has not undergone comprehensive, rigorous laboratory validation. Although this repository summarizes limited preliminary wet-lab results from an exploratory binder-design application, these observations do not establish the framework's general effectiveness, robustness, or reproducibility. All designed sequences and computational outputs should therefore be treated as research hypotheses requiring independent experimental validation.
 
 BetterMPNN is a reinforcement-learning framework for fixed-backbone protein sequence optimization. It uses **Group Relative Policy Optimization (GRPO)** with structure-prediction feedback (e.g., AlphaFold 3) to adapt ProteinMPNN sequence sampling through an exploration–evaluation–optimization loop. With a pluggable structure prediction environment as the reward signal, the framework enriches high-confidence candidate sequences for a target backbone and also supports frozen large-scale multi-seed screening parallelized across GPUs on a cluster.
 
@@ -43,8 +43,6 @@ The following are wet-lab validation results from our own application of BetterM
 **Binder design — exploratory GZMK SPR screen.** Of the **10 candidates with interpretable SPR measurements, 8 were binding-positive for GZMK**. Micromolar-level affinities were reported for selected binders. This preliminary result describes the interpretable subset, not an overall design success rate.
 
 The [2025 iGEM Wiki](https://2025.igem.wiki/shanghaitech-china/software) documents the method and notes ongoing wet-lab validation; the SPR subset result above is reported here by the project team.
-
-**Odorant-binding protein (OBP) for gas sensing.** Applied to OBP design as a gas-sensitive material, producing designs with micromolar-level affinity for the target odorant molecules.
 
 **Training Trajectories**
 
