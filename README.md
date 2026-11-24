@@ -3,11 +3,11 @@
 > [!WARNING]
 > **Experimental validation status:** BetterMPNN has not undergone comprehensive, rigorous laboratory validation. Although this repository summarizes limited preliminary wet-lab results from an exploratory binder-design application, these observations do not establish the framework's general effectiveness, robustness, or reproducibility. All designed sequences and computational outputs should therefore be treated as research hypotheses requiring independent experimental validation.
 
-BetterMPNN is a reinforcement-learning framework for fixed-backbone protein sequence optimization. It uses **Group Relative Policy Optimization (GRPO)** with structure-prediction feedback (e.g., AlphaFold 3) to adapt ProteinMPNN sequence sampling through an exploration–evaluation–optimization loop. With a pluggable structure prediction environment as the reward signal, the framework enriches high-confidence candidate sequences for a target backbone and also supports frozen large-scale multi-seed screening parallelized across GPUs on a cluster.
+BetterMPNN is a reinforcement-learning framework for fixed-backbone protein sequence optimization. It uses **Group Relative Policy Optimization (GRPO)** with any black-box quantitative scorer (with AlphaFold 3 bundled as a reference environment) to iteratively update ProteinMPNN through an exploration–evaluation–optimization loop, enriching higher-scoring candidate sequences for a target backbone and supporting frozen large-scale multi-seed screening parallelized across GPUs on a cluster.
 
 ## Design
 
-Current protein design tools can generate sequences in a forward pass but have no mechanism to learn from downstream evaluation. BetterMPNN bridges this gap by introducing a reinforcement learning feedback loop: an **Environment** (any structure predictor) scores the generated sequences, and **GRPO** uses those scores to iteratively update ProteinMPNN — enabling the model to learn from evaluation outcomes and progressively converge toward higher-scoring designs.
+Standard sequence-design workflows keep the generator fixed, so search information is carried only by a pool of candidate sequences. BetterMPNN instead updates ProteinMPNN directly: a black-box **Environment** scores each batch, and **GRPO** backpropagates group-relative advantages through the generator's log-probabilities (requiring no gradients from the scorer). Carrying information in the model weights for optimization allows the generator itself to progressively adapt to the target objective.
 
 ![BetterMPNN Workflow](assets/images/workflow.webp)
 
@@ -16,7 +16,7 @@ Current protein design tools can generate sequences in a forward pass but have n
 The three components:
 
 - **Agent (ProteinMPNN)** — Generates sequences under fixed-backbone constraints
-- **Environment** — Black-box scoring: `sequence → scalar reward`. Pluggable — AF3, Protenix, ESMFold, or any custom predictor
+- **Environment** — Black-box scoring: `sequence → scalar reward` (no differentiability required). Pluggable across structure predictors (AF3, Protenix, ESMFold), physics/geometry terms, or ML property models
 - **GRPO** — Computes group-relative advantages and updates the agent with KL-regularized policy gradient
 
 Each step: sample N sequences → score them → compute advantages relative to the group mean → backpropagate the KL-regularized GRPO loss → repeat. Each step draws fresh sequences and takes a single gradient update with a detached self-ratio (value 1, no PPO-style clipping). The policy is kept in eval mode (dropout off) during sampling and log-prob evaluation so forward log-probs are deterministic — step-0 KL is 0 while parameters remain trainable. Sampling uses configurable temperature, while log-probs are evaluated from unscaled forward logits under the same decoding order.
@@ -35,6 +35,17 @@ The included AF3 environment combines: `Reward = clamp(a * (1 - PAE / PAE_MAX) +
 where `PAE` is the mean of AF3's inter-chain `chain_pair_pae_min` between the designed chain and the others (an interface-confidence proxy, not the full mean PAE matrix), `PAE_MAX = 31.75`, and optional `open_rmsd` / `closed_rmsd` terms activate when conformational reference PDBs and weights are provided.
 
 By pre-computing the target's MSA and running AF3 in inference-only mode (no data pipeline), each evaluation takes on the order of a minute on a modern data-center GPU; exact timing depends on the GPU, sequence lengths, and the number of diffusion samples and recycles.
+
+### Beyond Binding
+
+Any evaluator that maps a sequence or structure to a numerical score can serve as the `Environment`—no differentiability required:
+
+- **Binding & conformations** *(bundled AF3 example)* — interface confidence (ipTM/PAE), small-molecule ligands, decoy specificity, open/closed RMSD
+- **Enzymes & catalytic sites** — theozyme/active-site geometry, catalytic metal probability (e.g., Metal3D), pocket enclosure, pKa (PROPKA3), electrostatics
+- **Humanization & immunogenicity** — humanness/germline scores (e.g., OASis, BioPhi, AbNatiV), MHC-II predictors, paired with structural preservation
+- **Stability & multi-objective design** — thermostability (ΔΔG / Rosetta), solubility, hydrophobicity, expressibility, or weighted combinations
+
+*(The repository bundles AF3 as a reference environment; other objectives use the same `Environment` interface and require task-specific experimental validation.)*
 
 ## Results
 
@@ -182,9 +193,11 @@ Custom environment:
 ```python
 from bettermpnn.environment.base import Environment, EvalResult
 
-class MyPredictor(Environment):
+class CustomObjective(Environment):
     def evaluate(self, sequence, step=0, variant=0):
-        return EvalResult(score=my_model.predict(sequence).confidence)
+        # Any non-differentiable scorer: structure, enzyme geometry, humanness, pKa, stability...
+        score = 0.5 * score_structure(sequence) + 0.5 * score_task(sequence)
+        return EvalResult(score=score)
 ```
 
 ## Development
