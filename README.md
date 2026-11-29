@@ -1,5 +1,24 @@
 <h1 align="center">BetterMPNN</h1>
 
+<p align="center">
+  <em>GRPO-based reinforcement learning for fixed-backbone protein sequence optimization</em>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Terry-Wang-Lynx/BetterMPNN/actions/workflows/tests.yml"><img src="https://github.com/Terry-Wang-Lynx/BetterMPNN/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+  <img src="https://img.shields.io/badge/python-%3E%3D3.10-3776AB?logo=python&logoColor=white" alt="Python >=3.10">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+  <a href="https://2025.igem.wiki/shanghaitech-china/software"><img src="https://img.shields.io/badge/iGEM%202025-Wiki-0066cc" alt="iGEM 2025 Wiki"></a>
+</p>
+
+<p align="center">
+  <a href="#design">Design</a> ·
+  <a href="#results">Results</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#development">Development</a> ·
+  <a href="#references">References</a>
+</p>
+
 > [!WARNING]
 > **Experimental validation status:** BetterMPNN has not undergone comprehensive, rigorous laboratory validation. Although this repository summarizes limited preliminary wet-lab results from an exploratory binder-design application, these observations do not establish the framework's general effectiveness, robustness, or reproducibility. All designed sequences and computational outputs should therefore be treated as research hypotheses requiring independent experimental validation.
 
@@ -131,7 +150,8 @@ Only the target needs a rich MSA; the redesigned chain uses a single-sequence MS
 
 The bundled `configs/af3_template.json` is a protein–protein binder (no ligand). To use the `ligand.smiles` / `decoy_smiles` features, add a `ligand` entry to the template — otherwise those options raise a clear error.
 
-**Key Parameters**
+<details>
+<summary><strong>Key Parameters & Configuration Notes</strong></summary>
 
 The "Default" column below shows the values used in `configs/example.yaml`; the dataclass defaults in `bettermpnn/config.py` are more conservative (e.g. `steps=10`) and are overridden by any value you set in the config.
 
@@ -158,6 +178,8 @@ The "Default" column below shows the values used in `configs/example.yaml`; the 
 
 > `seed` makes the Python/NumPy/torch sampling reproducible (per step, `seed + step`); GPU kernel nondeterminism and AF3/JAX inference are not controlled, so exact scores may still vary slightly across machines.
 
+</details>
+
 **Output** (the `--output` dir; the bundled SLURM launchers set it to `output_training_<jobid>` / `output_sampling_<jobid>`)
 
 ```
@@ -169,7 +191,8 @@ output/
 └── mpnn_final.pt           # Final model
 ```
 
-**Environment Setup**
+<details>
+<summary><strong>Environment Setup (AF3 Singularity / Conda / Custom Environment)</strong></summary>
 
 AF3 (Singularity):
 ```yaml
@@ -199,6 +222,8 @@ class CustomObjective(Environment):
         score = 0.5 * score_structure(sequence) + 0.5 * score_task(sequence)
         return EvalResult(score=score)
 ```
+
+</details>
 
 ## Development
 
